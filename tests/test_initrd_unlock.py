@@ -42,7 +42,10 @@ elif tool == 'cryptsetup':
         output = 'Tokens:\n'
     else:
         assert args == ['open', '--allow-discards', '--key-file=-', '/fixture/root', 'root']
-        status = int(sys.stdin.buffer.read() != state['password'].encode())
+        # The exit codes of cryptsetup 2.8: 2 for a wrong password, 1 for an empty one.
+        answer = sys.stdin.buffer.read()
+        status = state['disk_error'] or (
+            0 if answer == state['password'].encode() else 2 if answer else 1)
         state['opened'] = status == 0
         event['accepted'] = status == 0
 elif tool == 'blkid':
@@ -85,13 +88,15 @@ sys.exit(status)
 
 class InitrdUnlockTests(unittest.TestCase):
     def unlock(self, answers, cache=None, cache_error='', temporary_key=False,
-               phase='configured', uuid='fixture-uuid', password=PASSWORD):
+               phase='configured', uuid='fixture-uuid', password=PASSWORD,
+               disk_error=0):
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
             state_file = temporary / 'state.json'
             state_file.write_text(json.dumps(dict(
                 answers=answers, password=password, cache=cache, events=[],
-                cache_error=cache_error, opened=temporary_key, timeout=None, uuid=uuid)))
+                cache_error=cache_error, opened=temporary_key, timeout=None, uuid=uuid,
+                disk_error=disk_error)))
             for name in ('systemd-ask-password', 'cryptsetup', 'keyctl', 'blkid', 'udevadm'):
                 tool = temporary / name
                 tool.write_text(TOOL)
@@ -154,11 +159,21 @@ class InitrdUnlockTests(unittest.TestCase):
         self.assert_published(['rejected answer', PASSWORD], [PASSWORD])
         self.assert_published(['rejected answer', PASSWORD], [PASSWORD, 'stale last answer'])
 
-    def test_exhausted_or_cancelled_prompts_preserve_the_cache(self):
-        for answers in (['rejected answer'] * 3, ['rejected answer', None]):
+    def test_every_wrong_or_empty_password_is_asked_again(self):
+        for wrong in ('rejected answer', '', RECOVERY_KEY.lower()):
+            with self.subTest(wrong=wrong):
+                self.assert_published([wrong] * 5 + [PASSWORD])
+
+    def test_disk_errors_give_up_after_three(self):
+        result, state = self.unlock([PASSWORD] * 5, disk_error=4)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sum(e['tool'] == 'systemd-ask-password' for e in state['events']), 3)
+
+    def test_failed_or_cancelled_prompts_preserve_the_cache(self):
+        for answers, disk_error in (([PASSWORD] * 3, 4), (['rejected answer', None], 0)):
             with self.subTest(answers=answers):
                 cache = [PASSWORD, 'older disk password']
-                result, state = self.unlock(answers, cache)
+                result, state = self.unlock(answers, cache, disk_error=disk_error)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(state['cache'], cache)
                 self.assertFalse(any(e['tool'] == 'keyctl' for e in state['events']))
