@@ -272,7 +272,10 @@ low_power_mode = battery
 
 When the power source starts to match, the profile switches to Power Saver;
 when it stops matching, the previous profile comes back, unless the user
-picked a profile in between. GNOME's own "Automatic Power Saver" (Power
+picked a profile in between. The previous profile is kept in
+`/var/lib/aurora/low-power-mode-previous`, so it also comes back after a
+package upgrade restarted the service or the Mac was restarted in between.
+GNOME's own "Automatic Power Saver" (Power
 Saver at low battery, `power-saver-profile-on-low-battery`) is separate and
 stays on.
 

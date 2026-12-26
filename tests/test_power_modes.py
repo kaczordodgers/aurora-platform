@@ -4,6 +4,7 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader('power_modes', str(ROOT / 'power/aurora-power-modes'))
@@ -400,6 +401,106 @@ class Schedule(unittest.TestCase):
         self.assertEqual(pm.Scheduler('always').update(None, 'balanced'), 'power-saver')
         self.assertEqual(pm.Scheduler('adapter').update('adapter', 'balanced'), 'power-saver')
         self.assertIsNone(pm.Scheduler('adapter').update('battery', 'balanced'))
+
+
+class LowPowerModeAcrossRestart(unittest.TestCase):
+    """main() stopped (SIGTERM, as a package upgrade or shutdown does) and started again.
+
+    The profile daemon keeps its profile meanwhile, as power-profiles-daemon does."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.previous = Path(tmp.name) / 'aurora' / 'low-power-mode-previous'
+        self.profile = 'balanced'
+        self.source = 'adapter'
+        self.mode = 'battery'
+
+    def set_profile(self, profile):
+        self.profile = profile
+        return True
+
+    def run_daemon(self, *steps):
+        """One run of main(); each step happens while it waits, then it is stopped."""
+        steps, handlers = list(steps), {}
+
+        def wait(*_):
+            if steps:
+                steps.pop(0)()
+            else:
+                handlers[pm.signal.SIGTERM]()
+            return [], [], []
+
+        conf = {'low_power_mode': self.mode, 'platform': 'off', 'rt_floor': 'off', 'aspm': 'off', 'eas': 'off'}
+        fakes = {
+            'load_config': lambda: conf,
+            'load_baselines': dict,
+            'save_baselines': lambda *a, **k: None,
+            'drop_baselines': lambda *a, **k: None,
+            'write_status': lambda state: True,
+            'monitor': lambda **k: None,
+            'uevents': lambda: None,
+            'daemon_drives_class': lambda: False,
+            'power_source': lambda: self.source,
+            'active_profile': lambda: self.profile,
+            'set_profile': self.set_profile,
+            'log': lambda msg: None,
+        }
+        for name in ('load_previous', 'save_previous'):
+            real = getattr(pm, name, None)
+            if real:
+                fakes[name] = lambda *a, real=real: real(*a, path=str(self.previous))
+        with mock.patch.multiple(pm, **fakes), \
+                mock.patch.object(pm.signal, 'signal', lambda sig, handler: handlers.update({sig: handler})), \
+                mock.patch.object(pm.select, 'select', wait), \
+                self.assertRaises(SystemExit):
+            pm.main()
+
+    def set(self, **state):
+        return lambda: self.__dict__.update(state)
+
+    def test_restarted_on_battery(self):
+        self.run_daemon(self.set(source='battery'), lambda: None)
+        self.assertEqual(self.profile, 'power-saver')
+        self.run_daemon(self.set(source='adapter'), lambda: None)
+        self.assertEqual(self.profile, 'balanced')
+        self.assertFalse(self.previous.exists())
+
+    def test_stopped_on_battery_started_on_adapter(self):
+        self.profile = 'performance'
+        self.run_daemon(self.set(source='battery'), lambda: None)
+        self.source = 'adapter'
+        # The profile daemon is not up yet when this one starts.
+        self.profile = None
+        self.run_daemon(self.set(profile='power-saver'), lambda: None)
+        self.assertEqual(self.profile, 'performance')
+
+    def test_mode_turned_off_on_battery(self):
+        self.run_daemon(self.set(source='battery'), lambda: None)
+        self.mode = 'never'
+        self.run_daemon()
+        self.assertEqual(self.profile, 'balanced')
+
+    def test_users_own_power_saver_stays(self):
+        self.profile = 'power-saver'
+        self.run_daemon(self.set(source='battery'), lambda: None)
+        self.run_daemon(self.set(source='adapter'), lambda: None)
+        self.assertEqual(self.profile, 'power-saver')
+
+    def test_users_pick_on_battery_forgets_the_previous_profile(self):
+        self.run_daemon(self.set(source='battery'), self.set(profile='performance'),
+                        self.set(profile='power-saver'), lambda: None)
+        self.assertFalse(self.previous.exists())
+        self.run_daemon(self.set(source='adapter'), lambda: None)
+        self.assertEqual(self.profile, 'power-saver')
+
+    def test_damaged_file_is_ignored(self):
+        self.previous.parent.mkdir()
+        for raw in (b'', b'power-saver\n', b'turbo\n', b'\xff\xfe'):
+            self.previous.write_bytes(raw)
+            self.profile = 'power-saver'
+            self.run_daemon(lambda: None)
+            self.assertEqual(self.profile, 'power-saver')
 
 
 class SecondaryClusters(unittest.TestCase):

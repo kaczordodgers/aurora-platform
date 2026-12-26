@@ -78,6 +78,9 @@ STATUS = '/run/aurora-power-modes/status.json'
 # restart of the daemon but not a reboot, so after a crash (Restart=on-failure)
 # the legs go back to these values, not to whatever power-saver had written.
 BASELINES = '/run/aurora-power-modes/baselines.json'
+# The profile to go back to when low_power_mode lets go of power-saver.  The
+# profile daemon keeps power-saver over a reboot, so this has to outlive one too.
+PREVIOUS = '/var/lib/aurora/low-power-mode-previous'
 POWER_SUPPLY = '/sys/class/power_supply'
 PPD = (
     ('org.freedesktop.UPower.PowerProfiles', '/org/freedesktop/UPower/PowerProfiles'),
@@ -747,10 +750,10 @@ class Scheduler:
     while the condition holds is kept.
     """
 
-    def __init__(self, mode):
+    def __init__(self, mode, previous=None):
         self.mode = mode
         self.wanted = None
-        self.previous = None    # profile to restore; None when we did not switch
+        self.previous = previous    # profile to restore; None when we did not switch
 
     def update(self, source, profile):
         """Returns the profile to set, or None."""
@@ -946,6 +949,33 @@ def save_baselines(legs, path=BASELINES, saved=None):
         log('cannot save the baselines to %s: %s' % (path, e))
 
 
+def load_previous(path=PREVIOUS):
+    """The profile an earlier run left for power-saver, or None."""
+    try:
+        with open(path) as f:
+            value = f.read().strip()
+    except (OSError, ValueError):
+        return None
+    return value if value in PROFILES and value != 'power-saver' else None
+
+
+def save_previous(profile, path=PREVIOUS):
+    try:
+        if profile is None:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write(profile + '\n')
+        os.replace(tmp, path)
+    except OSError as e:
+        log('cannot save the previous profile to %s: %s' % (path, e))
+
+
 def drop_baselines(path=BASELINES, keep=None):
     """Remove saved baselines, or rewrite the file with only unrestored entries."""
     if keep:
@@ -984,7 +1014,8 @@ def main():
     if mode not in LOW_POWER_MODES:
         log('low_power_mode %r unknown; using never' % mode)
         mode = 'never'
-    sched = Scheduler(mode)
+    previous = load_previous()
+    sched = Scheduler(mode, previous)
     log('legs: %s; low_power_mode=%s' % (
         ', '.join('%s (found %s)' % (leg.name, leg.baseline) for leg in legs) or 'none', mode))
 
@@ -1024,6 +1055,9 @@ def main():
     resumed = has_clusters  # reconcile any already-offlined cluster on startup
     while True:
         target = sched.update(source, profile)
+        if sched.previous != previous:
+            previous = sched.previous
+            save_previous(previous)
         if target and set_profile(target):
             log('low_power_mode=%s, power source %s: profile %s -> %s' % (mode, source, profile, target))
             profile = active_profile()
