@@ -39,6 +39,17 @@ class HideApplePartitionsRuleTest(unittest.TestCase):
         self.assertNotIn('SUBSYSTEMS=="usb"', text)
         self.assertNotIn('ATTRS{transport}=="pcie"', text)
 
+    def test_apfs_starts_read_only_on_every_bus(self):
+        lines = [line for line in RULE.read_text().splitlines() if line and not line.startswith('#')]
+        read_only = 'ENV{ID_FS_TYPE}=="apfs", ENV{UDISKS_MOUNT_OPTIONS_APFS_DEFAULTS}="ro"'
+        self.assertIn(read_only, lines)
+        # Only the action and subsystem checks may skip it: a USB disk, or one
+        # without a partition table, has to reach it too.
+        self.assertEqual(lines[:lines.index(read_only)], [
+            'ACTION!="add|change", GOTO="aurora_apple_partitions_end"',
+            'SUBSYSTEM!="block", GOTO="aurora_apple_partitions_end"',
+        ])
+
     def test_make_install_common_installs_rule(self):
         with tempfile.TemporaryDirectory() as td:
             subprocess.run(
