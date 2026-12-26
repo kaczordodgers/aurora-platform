@@ -19,9 +19,11 @@ ACTION!="add|change", GOTO="aurora_apple_partitions_end"
 SUBSYSTEM!="block", GOTO="aurora_apple_partitions_end"
 
 # An APFS disk the desktop opens starts read-only, on any bus. The apfs module
-# writes to an unencrypted volume unless told "ro", and desktops mount a USB
-# disk when it is plugged in, a Mac's backup too. A mount through udisks2 that
-# asks for "rw" still gets it; mount(8) and /etc/fstab don't read this.
+# writes to an unencrypted volume it supports unless told "ro", and desktops
+# mount a USB disk when it is plugged in, a Mac's backup too. Asking udisks2
+# for "rw" overrides this; the module still keeps a macOS 27 volume read-only.
+# udisks2 puts this above /etc/udisks2/mount_options.conf, so change it in a
+# later udev rule. mount(8) and /etc/fstab don't read it.
 ENV{ID_FS_TYPE}=="apfs", ENV{UDISKS_MOUNT_OPTIONS_APFS_DEFAULTS}="ro"
 
 ENV{DEVTYPE}!="partition", GOTO="aurora_apple_partitions_end"
